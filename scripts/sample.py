@@ -108,6 +108,20 @@ def parse_args():
                            "Only these atoms get new coordinates; the remaining "
                            "atoms keep their input positions. Docks the whole "
                            "molecule if omitted.")
+    # Feynman-Kac chirality steering (particle resampling toward correct handedness).
+    dock.add_argument('--fk_steer', action='store_true',
+                      help="Enable FK chirality steering: resample the n_samples "
+                           "particle batch toward the ligand's native stereochemistry "
+                           "mid-trajectory. Requires the whole batch in one forward pass "
+                           "(sets batch_size = n_samples).")
+    dock.add_argument('--fk_lambda', type=float, default=10.0,
+                      help="Steering strength: resample weight = softmax(lambda * potential).")
+    dock.add_argument('--fk_every', type=int, default=5,
+                      help="Resample every this many integration steps.")
+    dock.add_argument('--fk_tmin', type=float, default=0.1,
+                      help="Only steer once t >= fk_tmin (skip the pure-noise early steps).")
+    dock.add_argument('--fk_vscale', type=float, default=1.0,
+                      help="Chiral-volume scale in the tanh potential (A^3).")
 
     args = p.parse_args()
     args.batch_size = args.batch_size or args.n_samples
@@ -145,6 +159,35 @@ def main():
     logging.info("Preparing input...")
     ligand, pocket = prepare_input(args, model)
 
+    # Build the FK chirality-steering config from the ligand's native stereochemistry.
+    steer_cfg = None
+    if getattr(args, 'fk_steer', False):
+        import torch
+        from rdkit import Chem
+        from lddm.model.fk_steering import extract_stereo_targets
+        mol = Chem.SDMolSupplier(str(args.ligand), sanitize=True, removeHs=False)[0]
+        centers, neighbors, signs = extract_stereo_targets(mol)
+        if centers is None:
+            logging.warning("No assigned stereocenters found in --ligand; FK steering disabled.")
+        else:
+            # Index-consistency check: the featurized input coords must reproduce the target signs.
+            from lddm.model.fk_steering import signed_chiral_volumes
+            lig_x = ligand['x'].float().unsqueeze(0)  # [1,A,3], featurizer-order coords (= native pose)
+            check = torch.sign(signed_chiral_volumes(lig_x, centers, neighbors))[0]
+            check[check == 0] = 1.0
+            assert torch.equal(check, signs.float()), (
+                "stereo-index mismatch: SDF atom order != featurized tensor order; "
+                f"targets {signs.tolist()} vs featurized {check.tolist()}")
+            steer_cfg = {
+                'centers': centers.to(args.device), 'neighbors': neighbors.to(args.device),
+                'target_signs': signs.float().to(args.device),
+                'lam': args.fk_lambda, 'every': args.fk_every,
+                't_min': args.fk_tmin, 'v_scale': args.fk_vscale,
+            }
+            args.batch_size = args.n_samples  # steer the whole population in one forward pass
+            logging.info(f"FK steering ON: {len(centers)} stereocenter(s), lambda={args.fk_lambda}, "
+                         f"every={args.fk_every}, t_min={args.fk_tmin}; index check passed.")
+
     Path(args.output).parent.absolute().mkdir(parents=True, exist_ok=True)
     logging.info(f"Generating {args.n_samples} samples ({args.mode})")
 
@@ -168,6 +211,7 @@ def main():
                 new_data,
                 n_samples=1,
                 num_nodes=num_nodes,
+                steer=steer_cfg,
             )
             mol_samples.extend(rdmols)
 

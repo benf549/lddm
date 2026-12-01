@@ -51,10 +51,15 @@ class AbstractSampler:
         pred_ligand, pred_pocket = None, None
         return zt_ligand, zt_pocket, pred_ligand, pred_pocket
 
-    def __call__(self, ligand: Ligand, pocket: Residues, timesteps, t_start, t_end=1.0, return_frames=1, project_final=False, known_x=None, known_h=None, known_e=None, step_spacing='linear'):
+    def __call__(self, ligand: Ligand, pocket: Residues, timesteps, t_start, t_end=1.0, return_frames=1, project_final=False, known_x=None, known_h=None, known_e=None, step_spacing='linear', steer=None):
         """
         Take a version of the ligand and pocket (at any time step t_start) and
         simulate the generative process from t_start to t_end.
+
+        steer: optional Feynman-Kac chirality-steering config (dock mode only). Dict with
+            centers [C], neighbors [C,3], target_signs [C] (on `device`), plus scalars
+            lam, every, t_min, v_scale. At steering steps the N-particle batch is resampled
+            toward correct stereochemistry. See lddm.model.fk_steering.
         """
 
         # assert 0 < return_frames <= timesteps
@@ -97,6 +102,16 @@ class AbstractSampler:
             'entropy_h': torch.zeros(n_ligand_atoms, device=device)
         } if self.model.predict_confidence else None
 
+        # Feynman-Kac chirality steering: particles must be blocked copies of ONE ligand (dock mode).
+        if steer is not None:
+            assert n_ligand_atoms % n_samples == 0 and n_ligand_edges % n_samples == 0, \
+                "FK steering requires N equal-size particles (dock mode)"
+            steer_A = n_ligand_atoms // n_samples
+            steer_E = n_ligand_edges // n_samples
+            expected_mask = torch.arange(n_samples, device=device).repeat_interleave(steer_A)
+            assert torch.equal(ligand['mask'], expected_mask), \
+                "FK steering requires a blocked particle batch (per-particle contiguous atoms)"
+
         # for i, t in enumerate(torch.linspace(t_start, t_end - delta_t, timesteps)):
         for i, (t, delta_t) in enumerate(TimeSteps(timesteps, t_start=t_start, t_end=t_end, strategy=step_spacing)):
             t_array = torch.full((n_samples, 1), fill_value=t, device=device)
@@ -108,6 +123,18 @@ class AbstractSampler:
             if self.model.predict_confidence:
                 cumulative_uncertainty['sigma_x_squared'][known_x] = 0.0
                 cumulative_uncertainty['entropy_h'][known_h] = 0.0
+
+            # Feynman-Kac chirality steering: resample particles toward correct handedness mid-trajectory
+            if steer is not None and (i % steer['every'] == 0) and (t >= steer['t_min']) and (i < timesteps - 1):
+                from lddm.model import fk_steering
+                clean_x = self.model.project_final_ligand(ligand, pred_ligand, t_array)['x']
+                xN = clean_x.view(n_samples, steer_A, x_dim)
+                phi = fk_steering.chirality_potential(
+                    xN, steer['centers'], steer['neighbors'], steer['target_signs'],
+                    v_scale=steer.get('v_scale', 1.0))
+                fk_steering.fk_resample(
+                    ligand, cumulative_uncertainty, phi, steer['lam'], n_samples, steer_A, steer_E)
+                ligand = ligand.insert_known_variables()
 
             # save frame
             if (i + 1) % (timesteps // return_frames) == 0:

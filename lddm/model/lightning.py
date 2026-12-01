@@ -466,7 +466,7 @@ class LDDM(pl.LightningModule):
         
         # For metrics
         smiles_file = self.default_training_smiles_path
-        self.train_smiles = None if not smiles_file.exists() else np.load(smiles_file)
+        self.train_smiles = None if not smiles_file.exists() else np.load(smiles_file, allow_pickle=True)
 
         logging.debug(f"Setting up evaluators")
         self.evaluator = FullEvaluator(
@@ -1146,6 +1146,7 @@ class LDDM(pl.LightningModule):
             known_h=input_ligand['known_h'],
             known_e=input_ligand['known_e'],
             step_spacing=step_spacing,
+            steer=kwargs.get('steer'),
         )
 
         # Build mol objects
